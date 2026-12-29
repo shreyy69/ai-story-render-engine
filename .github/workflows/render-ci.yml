@@ -1,0 +1,32 @@
+name: Render CI
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig
+          fc-cache -f || true
+      - name: Install Python dependencies
+        run: pip install -r renderer/requirements.txt
+      - name: Run smoke render test
+        run: python renderer/tests/ci_smoke_render.py
+      - name: Run 15-min scale and vertical test
+        run: python renderer/tests/test_15min_scale_and_vertical.py
+      - name: Run cinema sync and motion test
+        run: python renderer/tests/test_cinema_sync_and_motion.py

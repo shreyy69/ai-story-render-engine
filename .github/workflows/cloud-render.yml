@@ -1,0 +1,296 @@
+name: Cloud Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Opaque job identifier"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('renderer/requirements.txt') }}
+      - name: Install system dependencies
+        run: |
+          set +x
+          set -euo pipefail
+          sudo apt-get update >/dev/null
+          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig >/dev/null
+          fc-cache -f >/dev/null 2>&1 || true
+          echo "Stage: dependencies installed"
+      - name: Install Python dependencies
+        run: |
+          set +x
+          set -euo pipefail
+          pip install -q -r renderer/requirements.txt
+          echo "Stage: python ready"
+      - name: Execute render pipeline
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL }}
+          WORKER_RENDER_TOKEN: ${{ secrets.WORKER_RENDER_TOKEN }}
+          PRIVATE_RELEASE_REPO: ${{ secrets.PRIVATE_RELEASE_REPO }}
+          PRIVATE_RELEASE_PAT: ${{ secrets.PRIVATE_RELEASE_PAT }}
+        run: |
+          set +x
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+
+          job_id = os.environ.get("JOB_ID", "").strip()
+          if not re.fullmatch(r"[A-Za-z0-9_-]{4,80}", job_id):
+              print("Stage: failed (invalid_job_id)")
+              sys.exit(1)
+
+          worker_base = os.environ.get("WORKER_BASE_URL", "").strip().rstrip("/")
+          worker_token = os.environ.get("WORKER_RENDER_TOKEN", "").strip()
+          release_repo = os.environ.get("PRIVATE_RELEASE_REPO", "").strip()
+          release_pat = os.environ.get("PRIVATE_RELEASE_PAT", "").strip()
+
+          if not (worker_base and worker_token and release_repo and release_pat):
+              print("Stage: failed (missing_config)")
+              sys.exit(1)
+
+          work_dir = os.path.abspath("_work")
+          beats_dir = os.path.join(work_dir, "beats")
+          os.makedirs(beats_dir, exist_ok=True)
+
+          def worker_get_bytes(path):
+              req = urllib.request.Request(
+                  f"{worker_base}{path}",
+                  headers={
+                      "X-Render-Callback-Secret": worker_token,
+                      "User-Agent": "video-render-runner/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=180) as r:
+                  return r.read()
+
+          def post_callback(payload):
+              data = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{worker_base}/api/cloud-jobs/{job_id}/callback",
+                  data=data,
+                  method="POST",
+                  headers={
+                      "X-Render-Callback-Secret": worker_token,
+                      "Content-Type": "application/json",
+                      "User-Agent": "video-render-runner/1.0",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return r.status
+              except Exception:
+                  return 0
+
+          def gh_api_json(method, url, body_obj=None):
+              data = None
+              headers = {
+                  "Authorization": f"token {release_pat}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "video-render-runner/1.0",
+              }
+              if body_obj is not None:
+                  data = json.dumps(body_obj).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, method=method, headers=headers)
+              with urllib.request.urlopen(req, timeout=120) as r:
+                  raw = r.read().decode("utf-8")
+                  return json.loads(raw) if raw else {}
+
+          def gh_upload_file(upload_template, filename, filepath, content_type):
+              base = re.sub(r"\{[^}]*\}", "", upload_template)
+              sep = "&" if "?" in base else "?"
+              url = f"{base}{sep}name={filename}"
+              size = os.path.getsize(filepath)
+              with open(filepath, "rb") as f:
+                  req = urllib.request.Request(
+                      url,
+                      data=f,
+                      method="POST",
+                      headers={
+                          "Authorization": f"token {release_pat}",
+                          "Accept": "application/vnd.github+json",
+                          "Content-Type": content_type,
+                          "Content-Length": str(size),
+                          "User-Agent": "video-render-runner/1.0",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=300) as r:
+                      return json.loads(r.read().decode("utf-8"))
+
+          def fail(code):
+              print(f"Stage: failed ({code})")
+              post_callback({"status": "FAILED", "error_message": code})
+              sys.exit(1)
+
+          try:
+              print("Stage: fetching manifest")
+              bundle = json.loads(worker_get_bytes(f"/api/cloud-jobs/{job_id}/render-bundle").decode("utf-8"))
+              assets = bundle.get("assets", [])
+              manifest_id = str(bundle.get("manifest_asset_id", "")).strip()
+              if not manifest_id:
+                  fail("manifest_missing")
+
+              manifest_bytes = worker_get_bytes(f"/api/cloud-jobs/{job_id}/render-assets/{manifest_id}")
+              manifest_path = os.path.join(work_dir, "render_manifest.json")
+              with open(manifest_path, "wb") as f:
+                  f.write(manifest_bytes)
+              manifest = json.loads(manifest_bytes.decode("utf-8"))
+
+              print("Stage: unpacking assets")
+              chapter_assets = sorted(
+                  [a for a in assets if str(a.get("name", "")).startswith("chapter_") and str(a.get("name", "")).endswith(".json")],
+                  key=lambda x: str(x.get("name", "")),
+              )
+              unpacked_audio = {}
+              unpacked_image = {}
+              for asset in chapter_assets:
+                  aid = str(asset.get("id", "")).strip()
+                  if not aid.isdigit():
+                      continue
+                  pack_bytes = worker_get_bytes(f"/api/cloud-jobs/{job_id}/render-assets/{aid}")
+                  pack = json.loads(pack_bytes.decode("utf-8"))
+                  for b in pack.get("beats", []):
+                      bid = re.sub(r"[^A-Za-z0-9_-]", "", str(b.get("beat_id", "")))
+                      if not bid:
+                          continue
+                      audio_b64 = b.get("audio_b64")
+                      image_b64 = b.get("image_b64")
+                      if audio_b64:
+                          raw_bytes = base64.b64decode(audio_b64)
+                          raw_path = os.path.join(beats_dir, f"{bid}.raw")
+                          wav_path = os.path.join(beats_dir, f"{bid}.wav")
+                          with open(raw_path, "wb") as af:
+                              af.write(raw_bytes)
+                          is_wav = len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE"
+                          cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+                          if not is_wav and b.get("audio_mime") == "audio/pcm":
+                              cmd += ["-f", "s16le", "-ar", "24000", "-ac", "1"]
+                          cmd += ["-i", raw_path, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", wav_path]
+                          proc = subprocess.run(cmd, capture_output=True)
+                          if proc.returncode == 0 and os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
+                              unpacked_audio[bid] = wav_path
+                              os.remove(raw_path)
+                          elif is_wav:
+                              os.replace(raw_path, wav_path)
+                              unpacked_audio[bid] = wav_path
+                          else:
+                              os.remove(raw_path)
+                      if image_b64:
+                          img_path = os.path.join(beats_dir, f"{bid}.png")
+                          with open(img_path, "wb") as imf:
+                              imf.write(base64.b64decode(image_b64))
+                          unpacked_image[bid] = img_path
+
+              beats = manifest.get("beats", [])
+              images = []
+              for b in beats:
+                  bid = str(b.get("beat_id", ""))
+                  if bid in unpacked_audio:
+                      b["audio_path"] = unpacked_audio[bid]
+                  if bid in unpacked_image:
+                      b["image_path"] = unpacked_image[bid]
+                  images.append(b.get("image_path"))
+              manifest["beats"] = beats
+              manifest["images"] = images
+
+              aspect = manifest.get("aspect_ratio") or bundle.get("aspect_ratio") or "16:9"
+              if aspect not in ("16:9", "9:16"):
+                  aspect = "16:9"
+              mode = manifest.get("animation_mode") or bundle.get("animation_mode") or "ultra_25d"
+              if mode not in ("ultra_25d", "cinematic_fast"):
+                  mode = "ultra_25d"
+
+              with open(manifest_path, "w", encoding="utf-8") as mf:
+                  json.dump(manifest, mf, ensure_ascii=False)
+
+              print(f"Stage: rendering (beats={len(beats)} chapters={len(chapter_assets)} aspect={aspect} mode={mode})")
+              out_mp4 = os.path.join(work_dir, "final.mp4")
+              out_srt = os.path.join(work_dir, "final.srt")
+              rproc = subprocess.run(
+                  [
+                      sys.executable,
+                      "renderer/parallax_render.py",
+                      "--manifest", manifest_path,
+                      "--out", out_mp4,
+                      "--mode", mode,
+                      "--aspect-ratio", aspect,
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              if rproc.returncode != 0 or not os.path.exists(out_mp4) or os.path.getsize(out_mp4) < 1024:
+                  fail("render_exec_failed")
+
+              for line in rproc.stdout.splitlines():
+                  if line.startswith("aspect "):
+                      print(f"Stage: render_metrics {line}")
+
+              size_mb = round(os.path.getsize(out_mp4) / (1024 * 1024), 2)
+              print(f"Stage: uploading artifact (size_mb={size_mb})")
+              rel_tag = f"story-{job_id}"
+              rel = gh_api_json(
+                  "POST",
+                  f"https://api.github.com/repos/{release_repo}/releases",
+                  {
+                      "tag_name": rel_tag,
+                      "name": rel_tag,
+                      "draft": False,
+                      "prerelease": True,
+                      "body": "",
+                  },
+              )
+              upload_tpl = rel.get("upload_url", "")
+              if not upload_tpl:
+                  fail("release_create_failed")
+
+              mp4_asset = gh_upload_file(upload_tpl, "final.mp4", out_mp4, "video/mp4")
+              mp4_asset_id = str(mp4_asset.get("id", "")).strip()
+              if not mp4_asset_id:
+                  fail("mp4_upload_failed")
+
+              if os.path.exists(out_srt) and os.path.getsize(out_srt) > 0:
+                  gh_upload_file(upload_tpl, "final.srt", out_srt, "application/x-subrip")
+
+              print("Stage: notifying completion")
+              status = post_callback({
+                  "status": "READY",
+                  "release_tag": rel_tag,
+                  "release_asset_id": mp4_asset_id,
+              })
+              if status < 200 or status >= 300:
+                  fail("callback_failed")
+              print("Stage: done")
+          except SystemExit:
+              raise
+          except urllib.error.HTTPError as exc:
+              fail(f"http_{exc.code}")
+          except Exception:
+              fail("unexpected_error")
+          PY
