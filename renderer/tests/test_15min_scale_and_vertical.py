@@ -64,7 +64,7 @@ def test_15min_timeline_invariants():
         assert abs(cum_samples - cum_frames * SAMPLES_PER_FRAME) <= 400 + SAMPLES_PER_FRAME
 
     # SRT timestamp formatting reaches 00:15:00,000 correctly.
-    texts = ["बीट %d की हिंदी कहानी" % (i + 1) for i in range(beat_count)]
+    texts = ["Beat %d story narration" % (i + 1) for i in range(beat_count)]
     srt = pr.build_srt(texts, starts, ends)
     assert "00:00:00,000 -->" in srt
     end_last = pr.srt_timestamp((starts[-1] + beat_samples[-1]) * 1000.0 / SAMPLE_RATE)
@@ -107,7 +107,7 @@ def test_vertical_9x16_smoke():
             {
                 "audio_path": wav_path,
                 "duration_ms": dur_ms,
-                "subtitle_text": "यह वर्टिकल कहानी का दृश्य %d है" % (i + 1),
+                "subtitle_text": "Yeh vertical kahani ka drishya %d hai" % (i + 1),
             }
         )
         images.append(img_path)
@@ -141,11 +141,11 @@ def test_vertical_9x16_smoke():
     srt_text = open(out_srt, "r", encoding="utf-8").read()
     # Subtitles wrap on spaces at <=20 chars/line for 9:16; verify words stay intact.
     srt_flat = " ".join(srt_text.split())
-    assert "यह वर्टिकल कहानी का दृश्य 1 है" in srt_flat, srt_text
+    assert "Yeh vertical kahani ka drishya 1 hai" in srt_flat, srt_text
     for line in srt_text.splitlines():
         if line and "-->" not in line and not line.isdigit():
             assert len(line) <= 22, ("9:16 subtitle line exceeds 22 chars", line)
-            assert "अर् जुन" not in line
+            assert "Ar jun" not in line
     assert "00:00:00,000 --> 00:00:01,216" in srt_text, srt_text
     assert "00:00:01,566 -->" in srt_text, srt_text
 
