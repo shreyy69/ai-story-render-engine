@@ -9,7 +9,7 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - name: Install system deps
         run: |
@@ -47,8 +47,9 @@ jobs:
             const outPath = `/tmp/bench3d/${mode}.mp4`;
             if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
 
+            console.log(`[${mode}] spawning ffmpeg ${W}x${H}@${FPS}`);
             const ffmpeg = spawn("ffmpeg", [
-              "-y", "-loglevel", "error",
+              "-y", "-loglevel", "warning",
               "-f", "rawvideo", "-pix_fmt", "rgba",
               "-s", `${W}x${H}`, "-r", String(FPS),
               "-i", "-",
@@ -61,46 +62,49 @@ jobs:
 
             const ffDone = new Promise((resolve, reject) => {
               ffmpeg.on("close", (code) => code === 0 ? resolve() : reject(new Error(`ffmpeg exit ${code}`)));
+              ffmpeg.on("error", reject);
             });
 
-            // Raw binary frame receiver to avoid PNG/JSON/base64 bottlenecks.
             let framesReceived = 0;
             const server = http.createServer((req, res) => {
-              if (req.method !== "POST" || req.url !== "/frame") {
-                res.writeHead(404); res.end(); return;
-              }
+              res.setHeader("Access-Control-Allow-Origin", "*");
+              res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+              res.setHeader("Access-Control-Allow-Headers", "*");
+              res.setHeader("Access-Control-Allow-Private-Network", "true");
+              if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+              if (req.method !== "POST" || req.url !== "/frame") { res.writeHead(404); res.end(); return; }
               const chunks = [];
               req.on("data", (c) => chunks.push(c));
               req.on("end", () => {
                 const buf = Buffer.concat(chunks);
                 framesReceived += 1;
+                if (framesReceived % 60 === 0 || framesReceived === 1) {
+                  console.log(`[${mode}] frame ${framesReceived}/${FRAMES} (${buf.length}B)`);
+                }
                 if (!ffmpeg.stdin.write(buf)) {
-                  ffmpeg.stdin.once("drain", () => {
-                    res.writeHead(200, { "Access-Control-Allow-Origin": "*" });
-                    res.end("ok");
-                  });
+                  ffmpeg.stdin.once("drain", () => { res.writeHead(200); res.end("ok"); });
                 } else {
-                  res.writeHead(200, { "Access-Control-Allow-Origin": "*" });
-                  res.end("ok");
+                  res.writeHead(200); res.end("ok");
                 }
               });
             });
             await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
             const { port } = server.address();
 
+            console.log(`[${mode}] launching chromium headless=${headless}`);
             const browser = await chromium.launch({ headless, args: launchArgs });
             try {
               const context = await browser.newContext({ viewport: { width: W, height: H } });
               const page = await context.newPage();
-              await page.goto(TARGET_URL, { waitUntil: "networkidle", timeout: 60000 });
+              page.setDefaultTimeout(30000);
+              page.on("pageerror", (e) => console.log(`[${mode}] pageerror: ${e.message}`));
+              await page.goto(TARGET_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
               await page.waitForFunction(() => Boolean(window.__STAGE_3D__ && window.__STAGE_3D__.stage), { timeout: 30000 });
-
-              // Switch to 16:9 demo preset and lock drawing buffer to 1280x720.
               await page.click('[data-preset="haveliSuspense"]');
+
               const meta = await page.evaluate(({ w, h }) => {
                 const handle = window.__STAGE_3D__;
                 const st = handle.stage;
-                const canvas = st.getCanvas();
                 st.r.setSize(w, h, false);
                 st.cam.aspect = w / h;
                 st.cam.updateProjectionMatrix();
@@ -118,8 +122,9 @@ jobs:
                   dur: handle.durationSec || 6,
                 };
               }, { w: W, h: H });
+              console.log(`[${mode}] ready renderer="${meta.renderer}" size=${meta.dw}x${meta.dh} dur=${meta.dur}`);
 
-              // Warm up 2 frames before timing.
+              // Warm up 2 frames
               await page.evaluate(() => {
                 window.__STAGE_3D__.renderAt(0);
                 window.__STAGE_3D__.renderAt(0.033);
@@ -134,10 +139,12 @@ jobs:
                   const sec = (f / fps) % Math.max(1, dur);
                   handle.renderAt(sec);
                   gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
-                  await fetch(`http://127.0.0.1:${port}/frame`, {
+                  const r = await fetch(`http://127.0.0.1:${port}/frame`, {
                     method: "POST",
+                    headers: { "Content-Type": "text/plain" },
                     body: px,
                   });
+                  if (!r.ok) throw new Error(`frame ${f} HTTP ${r.status}`);
                 }
               }, { total: FRAMES, fps: FPS, port, w: meta.dw, h: meta.dh, dur: meta.dur });
               const elapsedSec = (performance.now() - t0) / 1000;
@@ -149,48 +156,38 @@ jobs:
 
               const msPerFrame = (elapsedSec * 1000) / FRAMES;
               const fpsActual = FRAMES / elapsedSec;
-              const proj10Min = ((msPerFrame * 27000) / 60000);
-              return {
-                mode,
-                renderer: meta.renderer,
-                size: `${meta.dw}x${meta.dh}`,
-                frames: framesReceived,
-                elapsed_s: elapsedSec.toFixed(2),
-                ms_per_frame: msPerFrame.toFixed(2),
-                fps: fpsActual.toFixed(2),
-                mp4_bytes: mp4Bytes,
-                projected_10job_27000f_min: proj10Min.toFixed(1),
-              };
+              const proj10Min = (msPerFrame * 27000) / 60000;
+              console.log(`RESULT: ${mode} | ${framesReceived} | ${elapsedSec.toFixed(2)} | ${msPerFrame.toFixed(2)} | ${fpsActual.toFixed(2)} | ${mp4Bytes} | ${proj10Min.toFixed(1)} | renderer=${meta.renderer} | size=${meta.dw}x${meta.dh}`);
             } finally {
               await browser.close();
+              server.closeAllConnections?.();
               server.close();
             }
           }
 
-          const results = [];
           const runWhich = process.env.BENCH_MODE;
           if (runWhich === "xvfb") {
-            results.push(await runPass("xvfb_llvmpipe", false, [
+            await runPass("xvfb_llvmpipe", false, [
+              "--use-gl=angle",
               "--use-angle=gl",
               "--ignore-gpu-blocklist",
               "--disable-gpu-watchdog",
               "--disable-dev-shm-usage",
+              "--disable-web-security",
               "--no-sandbox",
-            ]));
+            ]);
           } else {
-            results.push(await runPass("swiftshader", true, [
+            await runPass("swiftshader", true, [
               "--use-gl=angle",
               "--use-angle=swiftshader",
               "--enable-unsafe-swiftshader",
-              "--no-sandbox",
               "--disable-dev-shm-usage",
-            ]));
-          }
-          for (const r of results) {
-            console.log(`${r.mode} | ${r.frames} | ${r.elapsed_s} | ${r.ms_per_frame} | ${r.fps} | ${r.mp4_bytes} | ${r.projected_10job_27000f_min} | renderer=${r.renderer} | size=${r.size}`);
+              "--disable-web-security",
+              "--no-sandbox",
+            ]);
           }
           JS
           echo "mode | frames | elapsed_s | ms_per_frame | fps | mp4_bytes | projected_10job_27000f_min | renderer | size"
-          BENCH_MODE=xvfb xvfb-run -a -s "-screen 0 1280x720x24" node /tmp/bench3d/run.mjs
-          BENCH_MODE=swiftshader node /tmp/bench3d/run.mjs
+          timeout 210 env BENCH_MODE=xvfb xvfb-run -a -s "-screen 0 1280x720x24" node /tmp/bench3d/run.mjs || echo "RESULT: xvfb_llvmpipe | FAILED_OR_TIMEOUT"
+          timeout 210 env BENCH_MODE=swiftshader node /tmp/bench3d/run.mjs || echo "RESULT: swiftshader | FAILED_OR_TIMEOUT"
           rm -rf /tmp/bench3d
