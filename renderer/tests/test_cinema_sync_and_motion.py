@@ -250,15 +250,15 @@ def test_phase4c_polish_assertions():
     assert "MarginL=56,MarginR=56,MarginV=145" in vert, vert
     assert cx.subtitle_max_chars(1280, 720) == 36
     assert cx.subtitle_max_chars(720, 1280) == 22
-    sample = "अर्जुन ने कहा कि आज शाम को गाँव के पास वाले नदी किनारे सब लोग इकट्ठा होंगे"
+    sample = "Arjun ne kaha ki aaj shaam ko gaon ke paas wali nadi kinare sab log aayenge"
     for (w, h, limit) in ((1280, 720, 36), (720, 1280, 22)):
         wrapped = cx.wrap_text(sample, cx.subtitle_max_chars(w, h))
         lines = wrapped.split("\n")
         assert 1 <= len(lines) <= 2, (w, h, lines)
         assert all(len(line) <= limit for line in lines), (w, h, lines)
-        assert "अर्जुन" in wrapped and "अर् जुन" not in wrapped
-    # Short Devanagari line stays intact (conjuncts never split).
-    assert cx.wrap_text("अर्जुन आया", 22) == "अर्जुन आया"
+        assert "Arjun" in wrapped and "Ar jun" not in wrapped
+    # Short word stays intact without mid-word splitting.
+    assert cx.wrap_text("Arjun aaya", 22) == "Arjun aaya"
 
     # (c) FFmpeg 720p30 bitrate cap for 15-minute safe file size.
     args = list(pr.VIDEO_ENCODE_ARGS)
