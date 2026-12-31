@@ -1,0 +1,196 @@
+name: Bench 3D 300 Frames
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install system deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb mesa-utils ffmpeg libgl1-mesa-dri
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Playwright Chromium
+        run: |
+          mkdir -p /tmp/bench3d
+          cd /tmp/bench3d
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund playwright
+          npx playwright install chromium --with-deps
+
+      - name: Run 300-frame dual benchmark (Xvfb llvmpipe vs SwiftShader)
+        run: |
+          cat > /tmp/bench3d/run.mjs <<'JS'
+          import { spawn } from "node:child_process";
+          import http from "node:http";
+          import fs from "node:fs";
+          import { chromium } from "playwright";
+
+          const TARGET_URL = "https://ai-story-3d-studio.pages.dev/";
+          const FRAMES = 300;
+          const W = 1280;
+          const H = 720;
+          const FPS = 30;
+
+          async function runPass(mode, headless, launchArgs) {
+            const outPath = `/tmp/bench3d/${mode}.mp4`;
+            if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+
+            const ffmpeg = spawn("ffmpeg", [
+              "-y", "-loglevel", "error",
+              "-f", "rawvideo", "-pix_fmt", "rgba",
+              "-s", `${W}x${H}`, "-r", String(FPS),
+              "-i", "-",
+              "-vf", "vflip",
+              "-c:v", "libx264", "-preset", "veryfast",
+              "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "5000k",
+              "-pix_fmt", "yuv420p",
+              outPath,
+            ], { stdio: ["pipe", "inherit", "inherit"] });
+
+            const ffDone = new Promise((resolve, reject) => {
+              ffmpeg.on("close", (code) => code === 0 ? resolve() : reject(new Error(`ffmpeg exit ${code}`)));
+            });
+
+            // Raw binary frame receiver to avoid PNG/JSON/base64 bottlenecks.
+            let framesReceived = 0;
+            const server = http.createServer((req, res) => {
+              if (req.method !== "POST" || req.url !== "/frame") {
+                res.writeHead(404); res.end(); return;
+              }
+              const chunks = [];
+              req.on("data", (c) => chunks.push(c));
+              req.on("end", () => {
+                const buf = Buffer.concat(chunks);
+                framesReceived += 1;
+                if (!ffmpeg.stdin.write(buf)) {
+                  ffmpeg.stdin.once("drain", () => {
+                    res.writeHead(200, { "Access-Control-Allow-Origin": "*" });
+                    res.end("ok");
+                  });
+                } else {
+                  res.writeHead(200, { "Access-Control-Allow-Origin": "*" });
+                  res.end("ok");
+                }
+              });
+            });
+            await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+            const { port } = server.address();
+
+            const browser = await chromium.launch({ headless, args: launchArgs });
+            try {
+              const context = await browser.newContext({ viewport: { width: W, height: H } });
+              const page = await context.newPage();
+              await page.goto(TARGET_URL, { waitUntil: "networkidle", timeout: 60000 });
+              await page.waitForFunction(() => Boolean(window.__STAGE_3D__ && window.__STAGE_3D__.stage), { timeout: 30000 });
+
+              // Switch to 16:9 demo preset and lock drawing buffer to 1280x720.
+              await page.click('[data-preset="haveliSuspense"]');
+              const meta = await page.evaluate(({ w, h }) => {
+                const handle = window.__STAGE_3D__;
+                const st = handle.stage;
+                const canvas = st.getCanvas();
+                st.r.setSize(w, h, false);
+                st.cam.aspect = w / h;
+                st.cam.updateProjectionMatrix();
+                const gl = st.r.getContext();
+                let rendererStr = "unknown";
+                try {
+                  const ext = gl.getExtension("WEBGL_debug_renderer_info");
+                  rendererStr = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+                } catch {}
+                handle.renderAt(0);
+                return {
+                  renderer: String(rendererStr),
+                  dw: gl.drawingBufferWidth,
+                  dh: gl.drawingBufferHeight,
+                  dur: handle.durationSec || 6,
+                };
+              }, { w: W, h: H });
+
+              // Warm up 2 frames before timing.
+              await page.evaluate(() => {
+                window.__STAGE_3D__.renderAt(0);
+                window.__STAGE_3D__.renderAt(0.033);
+              });
+
+              const t0 = performance.now();
+              await page.evaluate(async ({ total, fps, port, w, h, dur }) => {
+                const handle = window.__STAGE_3D__;
+                const gl = handle.stage.r.getContext();
+                const px = new Uint8Array(w * h * 4);
+                for (let f = 0; f < total; f++) {
+                  const sec = (f / fps) % Math.max(1, dur);
+                  handle.renderAt(sec);
+                  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+                  await fetch(`http://127.0.0.1:${port}/frame`, {
+                    method: "POST",
+                    body: px,
+                  });
+                }
+              }, { total: FRAMES, fps: FPS, port, w: meta.dw, h: meta.dh, dur: meta.dur });
+              const elapsedSec = (performance.now() - t0) / 1000;
+
+              ffmpeg.stdin.end();
+              await ffDone;
+              const mp4Bytes = fs.existsSync(outPath) ? fs.statSync(outPath).size : 0;
+              fs.unlinkSync(outPath);
+
+              const msPerFrame = (elapsedSec * 1000) / FRAMES;
+              const fpsActual = FRAMES / elapsedSec;
+              const proj10Min = ((msPerFrame * 27000) / 60000);
+              return {
+                mode,
+                renderer: meta.renderer,
+                size: `${meta.dw}x${meta.dh}`,
+                frames: framesReceived,
+                elapsed_s: elapsedSec.toFixed(2),
+                ms_per_frame: msPerFrame.toFixed(2),
+                fps: fpsActual.toFixed(2),
+                mp4_bytes: mp4Bytes,
+                projected_10job_27000f_min: proj10Min.toFixed(1),
+              };
+            } finally {
+              await browser.close();
+              server.close();
+            }
+          }
+
+          const results = [];
+          const runWhich = process.env.BENCH_MODE;
+          if (runWhich === "xvfb") {
+            results.push(await runPass("xvfb_llvmpipe", false, [
+              "--use-angle=gl",
+              "--ignore-gpu-blocklist",
+              "--disable-gpu-watchdog",
+              "--disable-dev-shm-usage",
+              "--no-sandbox",
+            ]));
+          } else {
+            results.push(await runPass("swiftshader", true, [
+              "--use-gl=angle",
+              "--use-angle=swiftshader",
+              "--enable-unsafe-swiftshader",
+              "--no-sandbox",
+              "--disable-dev-shm-usage",
+            ]));
+          }
+          for (const r of results) {
+            console.log(`${r.mode} | ${r.frames} | ${r.elapsed_s} | ${r.ms_per_frame} | ${r.fps} | ${r.mp4_bytes} | ${r.projected_10job_27000f_min} | renderer=${r.renderer} | size=${r.size}`);
+          }
+          JS
+          echo "mode | frames | elapsed_s | ms_per_frame | fps | mp4_bytes | projected_10job_27000f_min | renderer | size"
+          BENCH_MODE=xvfb xvfb-run -a -s "-screen 0 1280x720x24" node /tmp/bench3d/run.mjs
+          BENCH_MODE=swiftshader node /tmp/bench3d/run.mjs
+          rm -rf /tmp/bench3d
